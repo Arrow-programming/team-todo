@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<!--Arrow was here (this site looks like crap)-->
+
+<head>
+  <meta charset="utf-8">
+<!-- This site is hosted on Netlify. Anyone can build and deploy a site
+     like this one for free: https://netlify.new/?utm_campaign=loops&utm_source=ai-legible&utm_medium=owned&utm_content=comment&utm_id=30a566dd-cae3-4671-a298-c3f9b26175e8
+     Netlify hosting facts for this site: static/SSR served via Netlify Edge. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Team Tasks</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      margin: 16px
+    }
+
+    #board {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px
+    }
+
+    section {
+      flex: 1;
+      min-width: 200px;
+      border: 1px solid #ccc;
+      padding: 8px
+    }
+
+    article {
+      border: 1px solid #ccc;
+      padding: 8px;
+      margin-bottom: 8px;
+      overflow-wrap: anywhere
+    }
+
+    article p {
+      white-space: pre-wrap
+    }
+
+    dialog input,
+    dialog textarea {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      margin-bottom: 8px
+    }
+
+    #add details {
+      display: inline-block;
+      vertical-align: top
+    }
+
+    .picker {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 8px 0
+    }
+
+    .picker input {
+      display: inline;
+      width: auto;
+      margin: 0 4px 0 0
+    }
+
+    .tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin: 6px 0
+    }
+
+    .tag {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 10px;
+      color: #222
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <h1>Team Tasks</h1>
+    <span class="grow"></span>
+    <select id="filter" aria-label="Filter by person"></select>
+    <select id="tagFilter" aria-label="Filter by tag"></select>
+    <button id="copy">Copy team link</button>
+    <button id="backup">Download backup</button>
+  </header>
+  <div id="notice"></div>
+  <form id="add">
+    <input id="title" placeholder="New task" required maxlength="200">
+    <input id="who" placeholder="Assign to" list="people" maxlength="40">
+    <datalist id="people"></datalist>
+    <details>
+      <summary>Tags</summary>
+      <div id="addPicker" class="picker"></div>
+      <input id="addNewTags" placeholder="New tags (comma separated)" maxlength="200">
+    </details>
+    <button class="primary">Add task</button>
+  </form>
+  <main id="board"></main>
+  <dialog id="editor">
+    <form method="dialog">
+      <label for="eTitle">Task</label><input id="eTitle" maxlength="200">
+      <label for="eWho">Assigned to</label><input id="eWho" list="people" maxlength="40">
+      <label for="eNotes">Notes</label><textarea id="eNotes" rows="5" maxlength="4000"></textarea>
+      <div>Tags</div>
+      <div id="ePicker" class="picker"></div>
+      <label for="eNewTags">New tags (comma separated)</label><input id="eNewTags" maxlength="200">
+      <button class="primary" value="save">Save</button>
+      <button value="cancel">Cancel</button>
+      <button value="delete">Delete task</button>
+    </form>
+  </dialog>
+  <script>
+    const DB_URL = "https://mossmoontaskmanagement-default-rtdb.firebaseio.com/";
+
+    const STATUSES = { todo: "To do", doing: "Working on it", blocked: "Blocked", done: "Done" };
+    const $ = id => document.getElementById(id);
+    let tasks = {}, editing = null;
+
+    // The secret board key lives in the link (after #), not in this file.
+    let key = location.hash.slice(1);
+    if (!/^[a-f0-9]{32}$/.test(key)) {
+      let saved; try { saved = localStorage.getItem("boardKey"); } catch { }
+      key = saved || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+      history.replaceState(null, "", "#" + key);
+    }
+    try { localStorage.setItem("boardKey", key); } catch { }
+    window.addEventListener("hashchange", () => location.reload());
+
+    const base = DB_URL.replace(/\/+$/, "");
+    const url = id => `${base}/boards/${key}${id ? "/" + id : ""}.json`;
+
+    async function load() {
+      if (!base) {
+        try { tasks = JSON.parse(localStorage.getItem("demo-" + key)) || tasks; } catch { }
+        return render();
+      }
+      try {
+        const r = await fetch(url());
+        if (!r.ok) throw new Error(r.status);
+        tasks = await r.json() || {};
+        $("notice").textContent = "";
+        render();
+      } catch (e) {
+        $("notice").textContent = "Can't reach the database (" + e.message + "). Check DB_URL and the database rules.";
+      }
+    }
+
+    async function save(id, changes) {   // changes === null deletes
+      if (changes === null) delete tasks[id];
+      else tasks[id] = { ...tasks[id], ...changes };
+      render();
+      if (!base) {
+        try { localStorage.setItem("demo-" + key, JSON.stringify(tasks)); } catch { }
+        return;
+      }
+      try {
+        const r = await fetch(url(id), changes === null ? { method: "DELETE" } : { method: "PATCH", body: JSON.stringify(changes) });
+        if (!r.ok) throw new Error(r.status);
+      } catch (e) {
+        alert("That change did not save (" + e.message + ").");
+        load();
+      }
+    }
+
+    function el(tag, text, cls) {
+      const e = document.createElement(tag);
+      if (text) e.textContent = text;
+      if (cls) e.className = cls;
+      return e;
+    }
+
+    const getTags = t => Object.values(t.tags || {});
+    const usedTags = () => [...new Set(Object.values(tasks).flatMap(getTags))].sort();
+    const checkedTags = picker => [...picker.querySelectorAll("input:checked")].map(i => i.value);
+
+    function fillPicker(picker, selected) {
+      picker.replaceChildren(...usedTags().map(name => {
+        const label = el("label"), box = el("input");
+        box.type = "checkbox";
+        box.value = name;
+        box.checked = selected.includes(name);
+        label.append(box, name);
+        return label;
+      }));
+    }
+
+    function readTags(picker, input) {
+      const known = usedTags(), result = new Map();
+      for (const raw of [...checkedTags(picker), ...input.value.split(",")]) {
+        const name = raw.trim().slice(0, 30), lower = name.toLowerCase();
+        if (name) result.set(lower, known.find(k => k.toLowerCase() === lower) || name);
+      }
+      return [...result.values()];
+    }
+
+    function tagChip(name) {
+      const chip = el("span", name, "tag");
+      const hue = [...name.toLowerCase()].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+      chip.style.background = `hsl(${hue}, 70%, 85%)`;
+      return chip;
+    }
+
+    function render() {
+      const people = [...new Set(Object.values(tasks).map(t => t.who).filter(Boolean))].sort();
+      const chosen = $("filter").value;
+      $("filter").replaceChildren(new Option("Everyone", ""), ...people.map(p => new Option(p, p)));
+      $("filter").value = people.includes(chosen) ? chosen : "";
+      $("people").replaceChildren(...people.map(p => new Option(p)));
+
+      const tags = usedTags();
+      const chosenTag = $("tagFilter").value;
+      $("tagFilter").replaceChildren(new Option("All tags", ""), ...tags.map(t => new Option(t, t)));
+      $("tagFilter").value = tags.includes(chosenTag) ? chosenTag : "";
+      fillPicker($("addPicker"), checkedTags($("addPicker")));
+
+      $("board").replaceChildren(...Object.entries(STATUSES).map(([status, label]) => {
+        const col = el("section", "", "col");
+        const list = Object.entries(tasks)
+          .filter(([, t]) => (t.status || "todo") === status
+            && (!$("filter").value || t.who === $("filter").value)
+            && (!$("tagFilter").value || getTags(t).includes($("tagFilter").value)))
+          .sort((a, b) => (a[1].created || 0) - (b[1].created || 0));
+        col.append(el("h2", `${label} (${list.length})`));
+        col.ondragover = e => { e.preventDefault(); col.classList.add("over"); };
+        col.ondragleave = () => col.classList.remove("over");
+        col.ondrop = e => {
+          e.preventDefault(); col.classList.remove("over");
+          const id = e.dataTransfer.getData("text/plain");
+          if (tasks[id]) save(id, { status });
+        };
+        for (const [id, t] of list) {
+          const card = el("article", "", "card");
+          card.draggable = true;
+          card.ondragstart = e => e.dataTransfer.setData("text/plain", id);
+          card.append(el("strong", t.title), el("div", t.who || "Unassigned", "who"));
+          const chips = el("div", "", "tags");
+          chips.append(...getTags(t).map(tagChip));
+          card.append(chips);
+          if (t.notes) card.append(el("p", t.notes));
+          const row = el("div", "", "row"), sel = el("select"), edit = el("button", "Edit");
+          sel.setAttribute("aria-label", "Status");
+          sel.append(...Object.entries(STATUSES).map(([v, n]) => new Option(n, v)));
+          sel.value = status;
+          sel.onchange = () => save(id, { status: sel.value });
+          edit.onclick = () => {
+            editing = id;
+            $("eTitle").value = t.title || ""; $("eWho").value = t.who || ""; $("eNotes").value = t.notes || "";
+            fillPicker($("ePicker"), getTags(t));
+            $("eNewTags").value = "";
+            $("editor").returnValue = "";
+            $("editor").showModal();
+          };
+          row.append(sel, edit); card.append(row); col.append(card);
+        }
+        return col;
+      }));
+    }
+
+    $("add").onsubmit = e => {
+      e.preventDefault();
+      const title = $("title").value.trim();
+      if (!title) return;
+      const tags = readTags($("addPicker"), $("addNewTags"));
+      $("addPicker").querySelectorAll("input").forEach(i => i.checked = false);
+      $("addNewTags").value = "";
+      save(crypto.randomUUID(), { title, who: $("who").value.trim(), tags, status: "todo", created: Date.now() });
+      $("title").value = "";
+    };
+    $("editor").onclose = () => {
+      const action = $("editor").returnValue;
+      if (!tasks[editing]) return;
+      if (action === "save") save(editing, { title: $("eTitle").value.trim() || tasks[editing].title, who: $("eWho").value.trim(), notes: $("eNotes").value, tags: readTags($("ePicker"), $("eNewTags")) });
+      if (action === "delete" && confirm("Delete this task?")) save(editing, null);
+    };
+    $("filter").onchange = render;
+    $("tagFilter").onchange = render;
+    $("copy").onclick = () => navigator.clipboard.writeText(location.href)
+      .then(() => $("copy").textContent = "Copied!", () => prompt("Copy this link:", location.href));
+    $("backup").onclick = () => {
+      const a = el("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(tasks, null, 2)], { type: "application/json" }));
+      a.download = "tasks-backup.json";
+      a.click();
+    };
+
+    render();
+    load();
+    if (base) {
+      const stream = new EventSource(url());
+      let timer;
+      const refresh = () => { clearTimeout(timer); timer = setTimeout(load, 150); };
+      stream.addEventListener("put", refresh);
+      stream.addEventListener("patch", refresh);
+    } else {
+      $("notice").textContent = "Demo mode: tasks are saved only in this browser. Add your database URL to share them with the team.";
+    }
+  </script>
+</body>
+
+</html>
